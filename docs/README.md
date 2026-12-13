@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./assets/banner.svg" alt="bybit-trading-bot" width="100%" />
+</p>
+
 # Bybit Trading Bot
 
 <div align="left">

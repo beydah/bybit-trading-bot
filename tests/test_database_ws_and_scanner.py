@@ -147,6 +147,67 @@ def test_fetch_historical_klines_pagination_and_dedup(monkeypatch: pytest.Monkey
     assert hist["closes"] == [101.0, 102.0, 103.0, 104.0]
 
 
+def test_bybit_client_retries_rate_limit_10006_and_fails_fast_on_10001(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(bybit_client.time, "sleep", lambda _s: None)
+    calls = {"n": 0}
+
+    def fake_kline_retry(**_kwargs: Any) -> Dict[str, Any]:
+        calls["n"] += 1
+        if calls["n"] < 3:
+            return {"retCode": 10006, "retMsg": "Too many visits"}
+        return {"retCode": 0, "result": {"list": [["1000", "100", "105", "99", "102", "50"]]}}
+
+    mock_session = MagicMock()
+    mock_session.get_kline.side_effect = fake_kline_retry
+    monkeypatch.setattr(bybit_client, "_get_session", lambda: mock_session)
+
+    res = bybit_client.fetch_klines("BTCUSDT", "15", limit=10)
+    assert res is not None and res["closes"] == [102.0]
+    assert calls["n"] == 3
+
+    # Non-retryable retCode 10001 must fail fast on attempt 1
+    bad_calls = {"n": 0}
+
+    def fake_bad_param(**_kwargs: Any) -> Dict[str, Any]:
+        bad_calls["n"] += 1
+        return {"retCode": 10001, "retMsg": "Invalid parameter"}
+
+    mock_session.get_kline.side_effect = fake_bad_param
+    with pytest.raises(bybit_client.BybitAPIError) as exc_info:
+        bybit_client.fetch_klines("BTCUSDT", "15", limit=10)
+    assert exc_info.value.ret_code == 10001
+    assert bad_calls["n"] == 1
+
+
+def test_bybit_demo_mode_session_and_private_ws_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    from bybit_scanner.core import config as cfg_mod
+    from bybit_scanner.market import private_ws
+
+    monkeypatch.setenv("BYBIT_TESTNET", "false")
+    monkeypatch.setenv("BYBIT_DEMO", "true")
+    cfg_mod.clear_config_cache()
+    bybit_client.reset_session()
+
+    captured: List[Dict[str, Any]] = []
+
+    def fake_http(**kwargs: Any) -> MagicMock:
+        captured.append(kwargs)
+        return MagicMock()
+
+    monkeypatch.setattr(bybit_client, "HTTP", fake_http)
+    bybit_client._get_session()
+    assert captured == [{"testnet": False, "demo": True}]
+
+    ws_url, use_testnet = private_ws._resolve_private_ws_url(None, None)
+    assert ws_url == private_ws.DEFAULT_PRIVATE_WS_DEMO_URL
+    assert use_testnet is False
+
+    bybit_client.reset_session()
+    cfg_mod.clear_config_cache()
+
+
 def test_signal_cooldown_deduplication(monkeypatch: pytest.MonkeyPatch) -> None:
     closes, highs, lows = build_long_hh_lh_hh_series()
     klines_payload = {

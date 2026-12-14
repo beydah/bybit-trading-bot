@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_PRIVATE_WS_MAINNET_URL = "wss://stream.bybit.com/v5/private"
 DEFAULT_PRIVATE_WS_TESTNET_URL = "wss://stream-testnet.bybit.com/v5/private"
+DEFAULT_PRIVATE_WS_DEMO_URL = "wss://stream-demo.bybit.com/v5/private"
 DEFAULT_PRIVATE_TOPICS: tuple[str, ...] = ("order", "execution")
 DEDUP_CACHE_MAXLEN = 2048
 RECENT_EVENTS_MAXLEN = 100
@@ -55,6 +56,11 @@ def _resolve_private_ws_url(base_ws_url: Optional[str], testnet: Optional[bool])
     env_url = os.getenv("BYBIT_PRIVATE_WS_URL", "").strip()
     if env_url:
         return env_url, use_testnet
+
+    env_demo = _parse_bool_env("BYBIT_DEMO")
+    use_demo = env_demo if env_demo is not None else bool(settings.bybit_demo)
+    if use_demo and not use_testnet:
+        return DEFAULT_PRIVATE_WS_DEMO_URL, False
 
     return (
         DEFAULT_PRIVATE_WS_TESTNET_URL if use_testnet else DEFAULT_PRIVATE_WS_MAINNET_URL,
@@ -763,6 +769,7 @@ __all__ = [
     "BybitPrivateStreamManager",
     "DEDUP_CACHE_MAXLEN",
     "DEFAULT_PRIVATE_TOPICS",
+    "DEFAULT_PRIVATE_WS_DEMO_URL",
     "DEFAULT_PRIVATE_WS_MAINNET_URL",
     "DEFAULT_PRIVATE_WS_TESTNET_URL",
     "build_auth_message",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import secrets
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, TypeVar
@@ -20,49 +21,94 @@ _T = TypeVar("_T")
 _session_lock = threading.Lock()
 _session: Optional[HTTP] = None
 _session_testnet: Optional[bool] = None
+_session_demo: Optional[bool] = None
 
 _MAX_RETRIES = 3
 _RETRY_BASE_SECONDS = 0.5
 _MAX_RETRY_DELAY_SECONDS = 4.0
 
+# Bybit V5 retCodes: fail fast on deterministic client/auth errors, retry transient rate/clock codes.
+_NON_RETRYABLE_RET_CODES = frozenset({10001, 10003, 10004, 10005, 10007, 10009, 10010, 110001, 110007})
+_RETRYABLE_RET_CODES = frozenset({10002, 10006, 10016, 10018})
+
+
+class BybitAPIError(RuntimeError):
+    """Structured Bybit V5 API error carrying numeric retCode and optional rate-limit reset timestamp."""
+
+    def __init__(
+        self,
+        ret_code: int,
+        ret_msg: str,
+        reset_timestamp_ms: Optional[int] = None,
+    ) -> None:
+        super().__init__(f"Bybit API error {ret_code}: {ret_msg}")
+        self.ret_code = int(ret_code)
+        self.ret_msg = str(ret_msg)
+        self.reset_timestamp_ms = reset_timestamp_ms
+
 
 def _get_session() -> HTTP:
-    """Return a cached keyless Bybit V5 HTTP session aligned with current testnet config."""
-    global _session, _session_testnet
-    testnet = bool(core_config.get_settings().bybit_testnet)
+    """Return a cached keyless Bybit V5 HTTP session aligned with current testnet/demo config."""
+    global _session, _session_testnet, _session_demo
+    settings = core_config.get_settings()
+    testnet = bool(settings.bybit_testnet)
+    demo = bool(settings.bybit_demo) and not testnet
     with _session_lock:
-        if _session is None or _session_testnet != testnet:
-            _session = HTTP(testnet=testnet)
+        if _session is None or _session_testnet != testnet or _session_demo != demo:
+            if demo:
+                try:
+                    _session = HTTP(testnet=False, demo=True)
+                except TypeError:
+                    _session = HTTP(testnet=False)
+            else:
+                _session = HTTP(testnet=testnet)
             _session_testnet = testnet
+            _session_demo = demo
         return _session
 
 
 def reset_session() -> None:
     """Clear the cached Bybit V5 HTTP session."""
-    global _session, _session_testnet
+    global _session, _session_testnet, _session_demo
     with _session_lock:
         _session = None
         _session_testnet = None
+        _session_demo = None
+
+
+def _compute_backoff_delay(attempt: int, exc: Exception) -> float:
+    """Calculate capped exponential backoff with jitter, honoring Bybit reset timestamps when present."""
+    jitter = secrets.randbelow(250) / 1000.0
+    delay = min(_MAX_RETRY_DELAY_SECONDS, _RETRY_BASE_SECONDS * (2**attempt) + jitter)
+    if isinstance(exc, BybitAPIError) and exc.reset_timestamp_ms is not None:
+        now_ms = int(time.time() * 1000)
+        wait_sec = max(0.0, (exc.reset_timestamp_ms - now_ms) / 1000.0)
+        if wait_sec > 0:
+            delay = min(_MAX_RETRY_DELAY_SECONDS, max(delay, wait_sec))
+    return delay
 
 
 def _execute_with_retries(operation_name: str, func: Callable[[], _T]) -> _T:
-    """Execute a synchronous Bybit HTTP call with bounded exponential backoff."""
+    """Execute a synchronous Bybit HTTP call with jittered exponential backoff and fail-fast rules."""
     last_exc: Optional[Exception] = None
     for attempt in range(_MAX_RETRIES):
         try:
             return func()
         except Exception as exc:
             last_exc = exc
+            safe_msg = logging_utils.sanitize_for_logs(str(exc))
+            if isinstance(exc, BybitAPIError) and exc.ret_code in _NON_RETRYABLE_RET_CODES:
+                logger.error("Bybit HTTP %s non-retryable error: %s", operation_name, safe_msg)
+                break
             logger.warning(
                 "Bybit HTTP %s failed (attempt %d/%d): %s",
                 operation_name,
                 attempt + 1,
                 _MAX_RETRIES,
-                exc,
+                safe_msg,
             )
             if attempt < _MAX_RETRIES - 1:
-                delay = min(_MAX_RETRY_DELAY_SECONDS, _RETRY_BASE_SECONDS * (2**attempt))
-                time.sleep(delay)
+                time.sleep(_compute_backoff_delay(attempt, exc))
 
     assert last_exc is not None
     logging_utils.add_log("error", f"BybitClient:{operation_name}", str(last_exc))
@@ -82,8 +128,19 @@ def _extract_result_list(response: Any) -> List[Any]:
         raise RuntimeError(f"Unexpected Bybit response type: {type(response).__name__}")
     ret_code = response.get("retCode", 0)
     if ret_code not in (0, "0", None):
-        ret_msg = response.get("retMsg", "Unknown Bybit API error")
-        raise RuntimeError(f"Bybit API error {ret_code}: {ret_msg}")
+        ret_msg = str(response.get("retMsg", "Unknown Bybit API error"))
+        try:
+            code_int = int(ret_code)
+        except (TypeError, ValueError):
+            raise RuntimeError(f"Bybit API error {ret_code}: {ret_msg}") from None
+        reset_raw = response.get("rateLimitResetTimestamp") or response.get("X-Bapi-Limit-Reset-Timestamp")
+        reset_ms: Optional[int] = None
+        if reset_raw is not None:
+            try:
+                reset_ms = int(reset_raw)
+            except (TypeError, ValueError):
+                reset_ms = None
+        raise BybitAPIError(ret_code=code_int, ret_msg=ret_msg, reset_timestamp_ms=reset_ms)
     result = response.get("result") or {}
     raw_list = result.get("list")
     return list(raw_list) if isinstance(raw_list, list) else []
@@ -127,17 +184,17 @@ def fetch_klines(
     resolved_interval = resolve_bybit_interval(interval)
     bounded_limit = max(1, min(int(limit), 1000))
 
-    def _call() -> Dict[str, Any]:
+    def _call() -> List[Any]:
         session = _get_session()
-        return session.get_kline(
+        response = session.get_kline(
             category="linear",
             symbol=clean_symbol,
             interval=resolved_interval,
             limit=bounded_limit,
         )
+        return _extract_result_list(response)
 
-    response = _execute_with_retries("fetch_klines", _call)
-    rows = _extract_result_list(response)
+    rows = _execute_with_retries("fetch_klines", _call)
     if not rows:
         return None
     parsed = _parse_kline_rows(rows)
@@ -171,9 +228,9 @@ def fetch_historical_klines(
         pages += 1
         current_end = cursor_end
 
-        def _call(end_ts: int = current_end) -> Dict[str, Any]:
+        def _call(end_ts: int = current_end) -> List[Any]:
             session = _get_session()
-            return session.get_kline(
+            response = session.get_kline(
                 category="linear",
                 symbol=clean_symbol,
                 interval=resolved_interval,
@@ -181,9 +238,9 @@ def fetch_historical_klines(
                 end=end_ts,
                 limit=1000,
             )
+            return _extract_result_list(response)
 
-        response = _execute_with_retries("fetch_historical_klines", _call)
-        rows = _extract_result_list(response)
+        rows = _execute_with_retries("fetch_historical_klines", _call)
         if not rows:
             break
 
@@ -234,15 +291,18 @@ def _fetch_linear_instruments() -> Dict[str, Dict[str, Any]]:
     for _ in range(10):
         page_cursor = cursor
 
-        def _call(next_cursor: str = page_cursor) -> Dict[str, Any]:
+        def _call(next_cursor: str = page_cursor) -> tuple[List[Any], str]:
             session = _get_session()
             kwargs: Dict[str, Any] = {"category": "linear", "limit": 1000}
             if next_cursor:
                 kwargs["cursor"] = next_cursor
-            return session.get_instruments_info(**kwargs)
+            response = session.get_instruments_info(**kwargs)
+            extracted = _extract_result_list(response)
+            result_obj = response.get("result") or {}
+            next_p = str(result_obj.get("nextPageCursor") or "").strip()
+            return extracted, next_p
 
-        response = _execute_with_retries("get_instruments_info", _call)
-        rows = _extract_result_list(response)
+        rows, next_page = _execute_with_retries("get_instruments_info", _call)
         for item in rows:
             if not isinstance(item, dict):
                 continue
@@ -251,8 +311,6 @@ def _fetch_linear_instruments() -> Dict[str, Dict[str, Any]]:
                 continue
             instruments[sym] = item
 
-        result_obj = response.get("result") or {}
-        next_page = str(result_obj.get("nextPageCursor") or "").strip()
         if not next_page or next_page == cursor:
             break
         cursor = next_page
@@ -262,12 +320,12 @@ def _fetch_linear_instruments() -> Dict[str, Dict[str, Any]]:
 def _fetch_linear_tickers() -> List[Dict[str, Any]]:
     """Fetch all linear market tickers."""
 
-    def _call() -> Dict[str, Any]:
+    def _call() -> List[Any]:
         session = _get_session()
-        return session.get_tickers(category="linear")
+        return _extract_result_list(session.get_tickers(category="linear"))
 
-    response = _execute_with_retries("get_tickers", _call)
-    return [row for row in _extract_result_list(response) if isinstance(row, dict)]
+    rows = _execute_with_retries("get_tickers", _call)
+    return [row for row in rows if isinstance(row, dict)]
 
 
 def fetch_filtered_symbols(
@@ -357,12 +415,11 @@ def fetch_symbol_volume(symbol: str) -> Optional[float]:
     """Fetch 24h quote turnover for a single linear perpetual symbol."""
     clean_symbol = validate_symbol(symbol)
 
-    def _call() -> Dict[str, Any]:
+    def _call() -> List[Any]:
         session = _get_session()
-        return session.get_tickers(category="linear", symbol=clean_symbol)
+        return _extract_result_list(session.get_tickers(category="linear", symbol=clean_symbol))
 
-    response = _execute_with_retries("fetch_symbol_volume", _call)
-    rows = _extract_result_list(response)
+    rows = _execute_with_retries("fetch_symbol_volume", _call)
     if not rows:
         return None
     item = rows[0]

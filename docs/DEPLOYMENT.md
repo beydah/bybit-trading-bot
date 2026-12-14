@@ -1,6 +1,6 @@
 # Deployment & Operations Guide
 
-This guide covers local `.venv` execution across all five `python -m bybit_scanner` CLI modes, environment configuration (including multi-exchange execution and RiskGuard variables), Docker & Dokploy container deployment, the 13-metric Prometheus + Grafana observability profile, and GitHub Actions CI/CD.
+This guide covers local `.venv` execution across all five `python -m bybit_scanner` CLI modes, environment configuration (including Bybit V5 Demo Trading, multi-exchange execution, and RiskGuard kill-switch variables), Docker & Dokploy container deployment, the 16-metric Prometheus + Grafana observability profile, and GitHub Actions CI/CD.
 
 ---
 
@@ -26,7 +26,7 @@ cp .env.example .env
 | Command | Mode | Description |
 | :------ | :--- | :---------- |
 | `python -m bybit_scanner --mode api --host 0.0.0.0 --port 8000` | **API (Default)** | Starts FastAPI (23 `/api/v1/*` routes + SSE), `/health/*`, `/metrics`, and `/mcp` via Uvicorn. |
-| `python -m bybit_scanner --mode mcp` | **MCP (`stdio`)** | Starts the 17-tool `bybit-scanner-bot` MCP server over standard I/O for IDE/agent clients. |
+| `python -m bybit_scanner --mode mcp` | **MCP (`stdio`)** | Starts the 19-tool `bybit-scanner-bot` MCP server over standard I/O for IDE/agent clients. |
 | `python -m bybit_scanner --mode worker` | **Worker** | Runs the hybrid WebSocket (`warmup_kline_buffers` + `confirm=true`) + REST background scanner loop and lazy Telegram notifier. |
 | `python -m bybit_scanner --mode backtest --symbol BTCUSDT --use-synthetic --json` | **Backtest** | Runs a causal non-repainting `v1`/`v2`/`v3` backtest (`--strategy-version v3`, `--period 15m`, `--htf-period 1h`). |
 | `python -m bybit_scanner --mode walk-forward --symbol BTCUSDT --use-synthetic --json` | **Walk-Forward** | Runs the 2D `zigzag_period x fee_bps` sensitivity matrix + rolling chronological OOS walk-forward suite. |
@@ -53,6 +53,7 @@ All runtime secrets, RiskGuard thresholds, and tuning knobs are loaded from `.en
 | `CORS_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | Comma-separated allowed CORS origins (`API_CORS_ORIGINS` alias supported). |
 | `BYBIT_MAIN_API_KEY` / `BYBIT_MAIN_SECRET_KEY` | *(optional)* | Bybit V5 API credentials (optional; public linear market scanning is keyless; required only for live Bybit order execution). |
 | `BYBIT_TESTNET` | `false` | Route Bybit REST, WebSocket, and CCXT sandbox traffic to Testnet when `true`. |
+| `BYBIT_DEMO` | `false` | Route Bybit V5 REST (`api-demo.bybit.com`), Private WS (`stream-demo.bybit.com`), and CCXT (`enable_demo_trading`) to Bybit Demo Trading when `true` (and `BYBIT_TESTNET=false`). |
 | `BYBIT_WS_URL` | *(unset)* | Optional WebSocket endpoint override. |
 | `BYBIT_DB_PATH` | `data/bot_data.db` | SQLite WAL database path (container default: `/app/data/bot_data.db`). |
 | `EXECUTION_MODE` | `paper` | Execution router mode (`paper` simulates fills in SQLite; `live` requires `LIVE_TRADING_CONFIRMED=true` + credentials). |
@@ -62,6 +63,7 @@ All runtime secrets, RiskGuard thresholds, and tuning knobs are loaded from `.en
 | `MAX_NOTIONAL_USD` | `1000.0` | Maximum per-order notional value in USD. |
 | `MAX_RISK_PER_TRADE_PCT` | `1.0` | Maximum percentage of equity risked per trade (`qty * |entry - stop_loss|`). |
 | `MAX_DAILY_LOSS_USD` | `250.0` | Daily realized loss circuit breaker threshold in USD. |
+| `MAX_CONSECUTIVE_ERRORS` | `5` | Consecutive live exchange error threshold that trips the automatic execution kill switch (blocks new risk while preserving `reduce_only` closes). |
 | `<EXCHANGE>_API_KEY` / `<EXCHANGE>_API_SECRET` | *(optional)* | Per-exchange CCXT credentials (e.g., `BINANCE_API_KEY`, `OKX_PASSWORD`, `KUCOIN_PASSPHRASE`, `HYPERLIQUID_WALLET_ADDRESS`, `HYPERLIQUID_PRIVATE_KEY`, `<EXCHANGE>_SANDBOX`). |
 | `GEMINI_API_KEY` | *(unset)* | Google Gemini API key for live `gemini-3.8-flash` confluence evaluation; unset activates deterministic fallback. |
 | `GEMINI_MODEL` | `gemini-3.8-flash` | Target Gemini model identifier (legacy `gemini-2.5-*` and older defaults auto-upgrade to `gemini-3.8-flash`). |
@@ -108,7 +110,7 @@ docker compose --profile observability up -d --build
 ```
 
 - **Prometheus (`http://localhost:9090`)**: Scrapes `bot:8000/metrics` every `15s` using `deploy/prometheus/prometheus.yml`. If `API_SECRET_KEY` is enabled, update `deploy/prometheus/prometheus.yml` with `authorization` / `X-API-Key` headers or restrict scraping to an internal network.
-- **Grafana (`http://localhost:3001`)**: Pre-provisioned via `deploy/grafana/provisioning/` with `deploy/grafana/bybit-scanner-dashboard.json` (`uid: bybit-scanner-v5`) visualizing all **13 `scanner_*` metrics** (`admin` / `admin` by default, overridable with `GRAFANA_ADMIN_USER` and `GRAFANA_ADMIN_PASSWORD`).
+- **Grafana (`http://localhost:3001`)**: Pre-provisioned via `deploy/grafana/provisioning/` with `deploy/grafana/bybit-scanner-dashboard.json` (`uid: bybit-scanner-v5`) visualizing all **16 `scanner_*` metrics** (`admin` / `admin` by default, overridable with `GRAFANA_ADMIN_USER` and `GRAFANA_ADMIN_PASSWORD`).
 
 ---
 

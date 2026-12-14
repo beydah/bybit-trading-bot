@@ -9,13 +9,13 @@ This document describes the `src/bybit_scanner/` package topology, ZigZag-Fibona
 | Layer | Module / Path | Responsibility |
 | :---- | :------------ | :------------- |
 | **Package Entrypoint** | `src/bybit_scanner/cli.py`, `__main__.py` | `python -m bybit_scanner --mode {api,mcp,worker,backtest,walk-forward}` unified CLI. |
-| **Core & Persistence** | `src/bybit_scanner/core/` | Pydantic `Settings`, `validators.py`, constant-time `auth.py`, SQLite WAL `database.py`, `events.py` (`EventBus`), `logging_utils.py`, Prometheus + OTel `telemetry.py`. |
-| **Domain Schemas** | `src/bybit_scanner/domain/schemas.py` | Pydantic v2 models (`SignalEvaluation`, `SettingsUpdateRequest`, `EvaluateSignalRequest`, `BacktestRequest`, `WalkForwardRequest`, `StreamStartRequest`, `OrderExecutionRequest`, `OrderExecutionResponse`, `ExchangeProfileInfo`, `ExecutionStatusResponse`, `FlattenPositionsRequest`). |
-| **Market & Streaming** | `src/bybit_scanner/market/` | Keyless Bybit V5 REST client (`bybit_client.py`), async WS manager with REST warm-up & `confirm=true` queue (`stream_manager.py`), hybrid WS/REST scanner (`scanner_service.py`). |
-| **Strategy & WFO** | `src/bybit_scanner/strategy/` | `zigzag_fib.py` (`v1`/`v2`/`v3`), causal `mtf_confluence.py`, causal 4H `regime.py`, `O(N*W)` `backtester.py`, 2D matrix + rolling OOS + `run_v3_finetune_grid` (`walk_forward.py`). |
-| **Execution Engine** | `src/bybit_scanner/execution/` | 8 featured + 100+ CCXT `profiles.py`, `risk_guard.py` triple live gate & circuit breakers, SQLite `paper_ledger.py`, async `ccxt_router.py`. |
+| **Core & Persistence** | `src/bybit_scanner/core/` | Pydantic `Settings` (incl. `BYBIT_DEMO`, `MAX_CONSECUTIVE_ERRORS`), `validators.py`, constant-time `auth.py`, SQLite WAL `database.py`, `events.py`, CWE-312 redacting `logging_utils.py`, 16-metric Prometheus + OTel `telemetry.py`. |
+| **Domain Schemas** | `src/bybit_scanner/domain/schemas.py` | Pydantic v2 models (`SignalEvaluation`, `SettingsUpdateRequest`, `EvaluateSignalRequest`, `BacktestRequest`, `WalkForwardRequest`, `StreamStartRequest`, `OrderExecutionRequest`, `OrderExecutionResponse`, `ExchangeProfileInfo`, `ExecutionStatusResponse`, `FlattenPositionsRequest`, `ReconcileRequest`, `PrivateStreamActionRequest`, `V3SymbolProfileUpdateRequest`). |
+| **Market & Streaming** | `src/bybit_scanner/market/` | Keyless/Demo Bybit V5 REST client with jittered backoff & fail-fast retCodes (`bybit_client.py`), async public/private WS managers (`stream_manager.py`, `private_ws.py`), hybrid WS/REST scanner (`scanner_service.py`). |
+| **Strategy & WFO** | `src/bybit_scanner/strategy/` | `zigzag_fib.py` (`v1`/`v2`/`v3`), `v3_profiles.py`, causal `mtf_confluence.py`, causal 4H `regime.py`, `O(N*W)` `backtester.py`, 2D matrix + rolling OOS + `run_v3_finetune_grid` (`walk_forward.py`). |
+| **Execution Engine** | `src/bybit_scanner/execution/` | 8 featured + 100+ CCXT `profiles.py`, `risk_guard.py` triple live gate, ATR sizing & consecutive-error kill switch, SQLite `paper_ledger.py`, `reconciler.py`, async `ccxt_router.py`. |
 | **Integrations** | `src/bybit_scanner/integrations/` | `gemini_evaluator.py` (`gemini-3.8-flash` Interactions API + deterministic fallback) and lazy `telegram_notifier.py`. |
-| **Interfaces (API / MCP)** | `src/bybit_scanner/interfaces/api/`, `interfaces/mcp/` | FastAPI 23 `/api/v1/*` routes (incl. SSE & execution), `/health/*`, `/metrics`, `MCPAuthMiddleware`, and independent 17-tool `MCPServer`. |
+| **Interfaces (API / MCP)** | `src/bybit_scanner/interfaces/api/`, `interfaces/mcp/` | FastAPI `/api/v1/*` routes (incl. SSE, private WS, reconciliation & execution), `/health/*`, `/metrics`, `MCPAuthMiddleware`, and independent 19-tool `MCPServer`. |
 | **Web Control Plane** | `web/` | Next.js 16 App Router (`shadcn/ui` Zinc theme, 5 views) with `/api/v1/[...slug]` live-or-snapshot proxy and `EventSource` SSE client. |
 
 > **Import Boundary**: `src/bybit_scanner/interfaces/mcp/server.py` imports exclusively from `core`, `domain`, `execution`, `integrations`, `market`, and `strategy`—never from `bybit_scanner.interfaces.api`.
@@ -78,9 +78,9 @@ Implemented in `src/bybit_scanner/execution/`:
 - **Paper Ledger (`paper_ledger.py`)**: Default `EXECUTION_MODE=paper` persists filled simulated orders, protective SL/TP IDs, partial/full `reduce_only` closes, and position flattening into SQLite `execution_orders` and `execution_positions` with zero network I/O.
 - **RiskGuard (`risk_guard.py`)**:
   - **Triple Live Safety Gate**: Live orders require `EXECUTION_MODE=live`, `LIVE_TRADING_CONFIRMED=true`, and valid exchange API credentials.
-  - **Circuit Breakers & Sizing**: Enforces `max_open_positions`, `max_notional_usd`, `max_risk_per_trade_pct`, `max_daily_loss_usd` daily realized PnL cutoff, and blocks `SHORT` orders on `spot` markets.
+  - **Circuit Breakers, ATR Sizing & Kill Switch**: Enforces `max_open_positions`, `max_notional_usd`, `max_risk_per_trade_pct`, fixed-fractional ATR sizing (`compute_atr_position_sizing`), `max_daily_loss_usd` daily realized PnL cutoff, consecutive-error kill switch (`MAX_CONSECUTIVE_ERRORS`), and blocks `SHORT` orders on `spot` markets.
 - **Async CCXT Router (`ccxt_router.py`)**:
-  - Deduplicates retries via `client_order_id`.
+  - Deduplicates retries via `client_order_id` and native Bybit V5 `orderLinkId`; supports Bybit Demo Trading (`BYBIT_DEMO=true` → `enable_demo_trading(True)`).
   - For `swap` futures: sets leverage (`set_leverage`) and attaches protective SL/TP orders with `reduceOnly=True`.
   - For `spot`: never sends `reduceOnly`, clamps protective size to free base balance via `fetch_balance()`, and uses `create_oco_order` when supported or falls back to separate SL/TP orders.
 
@@ -106,13 +106,11 @@ Implemented in `src/bybit_scanner/execution/`:
   - `GET /api/v1/execution/exchanges`, `GET /api/v1/execution/status`, `GET /api/v1/execution/orders`, `GET /api/v1/execution/positions`, `POST /api/v1/execution/orders`, `POST /api/v1/execution/orders/{client_order_id}/cancel`, `POST /api/v1/execution/positions/flatten`.
 
 ### Observability (`src/bybit_scanner/core/telemetry.py`)
-- Isolated `CollectorRegistry` (`REGISTRY`) with **13 scanner metrics**:
-  - `scanner_http_requests_total`, `scanner_http_request_duration_seconds`, `scanner_symbols_scanned_total`, `scanner_signals_found_total`, `scanner_cycle_duration_seconds`, `scanner_ws_active_streams`, `scanner_ws_reconnects_total`, `scanner_ws_triggered_scans_total`, `scanner_gemini_requests_total`, `scanner_gemini_latency_seconds`, `scanner_orders_routed_total`, `scanner_sse_clients_active`, `scanner_ws_warmup_bars_total`.
+- Isolated `CollectorRegistry` (`REGISTRY`) with **16 scanner metrics** (all mapped in `deploy/grafana/bybit-scanner-dashboard.json`), including HTTP, scanner cycles, WS streams/reconnects/warmup, private WS events, reconciliation runs, Gemini requests/latency, order routing, and SSE clients.
 - Configures OpenTelemetry `TracerProvider` with `BoundedInMemorySpanExporter(maxlen=256)` and optional `OTLPSpanExporter`.
 
-### 17-Tool MCP Server (`src/bybit_scanner/interfaces/mcp/server.py`)
-Mounted at `/mcp` via `MCPAuthMiddleware` (stateless Streamable HTTP) and runnable via `stdio`:
-- `get_scanner_status`, `start_market_scanner`, `stop_market_scanner`, `scan_single_symbol`, `get_recent_signals`, `evaluate_signal_with_gemini`, `run_signal_backtest`, `run_walk_forward_matrix`, `get_scanner_settings`, `update_scanner_settings`, `manage_websocket_streams`, `get_telemetry_summary`, `get_top_volume_symbols`, `list_supported_exchanges`, `execute_signal_order`, `get_execution_ledger`, `flatten_execution_positions`.
+### 19-Tool MCP Server (`src/bybit_scanner/interfaces/mcp/server.py`)
+Mounted at `/mcp` via `MCPAuthMiddleware` (stateless Streamable HTTP) and runnable via `stdio` — exposing 19 independent tools covering market scanning, backtesting, walk-forward optimization, execution routing, reconciliation, private WS fills, and per-symbol `v3` profiles.
 
 ### Gemini 3.8 Flash Evaluator (`src/bybit_scanner/integrations/gemini_evaluator.py`)
 - `resolve_gemini_model()` defaults to `gemini-3.8-flash` and auto-upgrades legacy prefixes (`gemini-2.5-`, `gemini-2.0-`, `gemini-1.5-`, `gemini-1.0-`).

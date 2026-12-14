@@ -206,6 +206,9 @@ class ExecutionStatusResponse(BaseModel):
     max_risk_per_trade_pct: float
     max_daily_loss_usd: float
     circuit_breaker_tripped: bool = False
+    consecutive_errors: int = 0
+    max_consecutive_errors: int = 5
+    kill_switch_tripped: bool = False
     supported_ccxt_exchanges_count: int
     featured_exchanges: List[ExchangeProfileInfo] = Field(default_factory=list)
     open_positions: List[Dict[str, Any]] = Field(default_factory=list)

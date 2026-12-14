@@ -14,6 +14,7 @@ import ccxt.async_support as ccxt_async
 
 from bybit_scanner.core import config as core_config
 from bybit_scanner.core import database as db
+from bybit_scanner.core import logging_utils
 from bybit_scanner.core.events import get_event_bus
 from bybit_scanner.domain.schemas import (
     ExecutionStatusResponse,
@@ -157,6 +158,7 @@ class MultiExchangeOrderRouter:
             client = exchange_cls(config_dict)
 
         sandbox_raw = (credentials.get("sandbox") or "").strip().lower()
+        demo_raw = (credentials.get("demo") or "").strip().lower()
         if sandbox_raw in ("1", "true", "yes", "on") and hasattr(client, "set_sandbox_mode"):
             try:
                 res = client.set_sandbox_mode(True)
@@ -164,8 +166,22 @@ class MultiExchangeOrderRouter:
                     await res
             except Exception as exc:
                 logger.warning(
-                    "Unable to enable sandbox mode for %s: %s", ccxt_exchange_id, exc
+                    "Unable to enable sandbox mode for %s: %s",
+                    ccxt_exchange_id,
+                    logging_utils.sanitize_for_logs(exc),
                 )
+        elif demo_raw in ("1", "true", "yes", "on") and ccxt_exchange_id == "bybit":
+            demo_fn = getattr(client, "enable_demo_trading", None)
+            if callable(demo_fn):
+                try:
+                    res = demo_fn(True)
+                    if inspect.isawaitable(res):
+                        await res
+                except Exception as exc:
+                    logger.warning(
+                        "Unable to enable Bybit demo trading: %s",
+                        logging_utils.sanitize_for_logs(exc),
+                    )
         return client
 
     @staticmethod
@@ -493,6 +509,8 @@ class MultiExchangeOrderRouter:
 
             side = resolve_order_side(request.direction, request.reduce_only)
             entry_params: Dict[str, Any] = {"clientOrderId": client_order_id}
+            if profile.exchange == "bybit":
+                entry_params["orderLinkId"] = client_order_id
             if request.reduce_only and request.market_type == "swap":
                 entry_params["reduceOnly"] = True
 
@@ -649,8 +667,14 @@ class MultiExchangeOrderRouter:
                 else f"Live order routed via CCXT ({ccxt_exchange_id})."
             )
             response = self._order_dict_to_response(saved, idempotent_replay=False, message=msg)
+            self._risk_guard.record_execution_success()
             self._publish_order_event(response)
             return response
+        except RiskViolationError:
+            raise
+        except Exception as exc:
+            self._risk_guard.record_execution_error(str(exc), risk_cfg=risk_cfg)
+            raise
         finally:
             await self._close_client(client)
 
@@ -921,7 +945,9 @@ class MultiExchangeOrderRouter:
             mode=cfg.execution_mode,
             db_path=self._db_path,
         )
-        tripped = cfg.max_daily_loss_usd > 0 and daily_pnl <= -abs(cfg.max_daily_loss_usd)
+        daily_tripped = cfg.max_daily_loss_usd > 0 and daily_pnl <= -abs(cfg.max_daily_loss_usd)
+        ks = self._risk_guard.get_kill_switch_status(cfg)
+        tripped = daily_tripped or bool(ks["kill_switch_tripped"])
 
         return ExecutionStatusResponse(
             execution_mode=cfg.execution_mode,  # type: ignore[arg-type]
@@ -935,11 +961,19 @@ class MultiExchangeOrderRouter:
             max_risk_per_trade_pct=cfg.max_risk_per_trade_pct,
             max_daily_loss_usd=cfg.max_daily_loss_usd,
             circuit_breaker_tripped=tripped,
+            consecutive_errors=int(ks["consecutive_errors"]),
+            max_consecutive_errors=int(ks["max_consecutive_errors"]),
+            kill_switch_tripped=bool(ks["kill_switch_tripped"]),
             supported_ccxt_exchanges_count=len(ccxt.exchanges),
             featured_exchanges=list_featured_profiles(),
             open_positions=open_positions,
             recent_orders=recent_orders,
         )
+
+    def reset_kill_switch(self) -> Dict[str, Any]:
+        """Reset the router's consecutive-error kill switch and return updated status."""
+        self._risk_guard.reset_kill_switch()
+        return self._risk_guard.get_kill_switch_status()
 
 
 _execution_router: Optional[MultiExchangeOrderRouter] = None

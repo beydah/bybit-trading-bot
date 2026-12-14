@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import os
+import threading
 from typing import Any, Dict, Optional
 
 from bybit_scanner.core import config as core_config
 from bybit_scanner.core import database as db
+from bybit_scanner.core import logging_utils
 from bybit_scanner.domain.schemas import OrderExecutionRequest
 from bybit_scanner.execution.profiles import ExchangeProfile
 
@@ -26,6 +28,7 @@ class RuntimeRiskConfig:
     max_notional_usd: float
     max_risk_per_trade_pct: float
     max_daily_loss_usd: float
+    max_consecutive_errors: int = 5
 
 
 @dataclass(frozen=True)
@@ -84,6 +87,9 @@ def resolve_risk_config() -> RuntimeRiskConfig:
         max_daily_loss_usd=max(
             0.0, _parse_float_env("MAX_DAILY_LOSS_USD", settings.max_daily_loss_usd)
         ),
+        max_consecutive_errors=max(
+            1, _parse_int_env("MAX_CONSECUTIVE_ERRORS", settings.max_consecutive_errors)
+        ),
     )
 
 
@@ -101,6 +107,88 @@ class RiskGuard:
 
     def __init__(self, db_path: Optional[str] = None) -> None:
         self._db_path = db_path
+        self._error_lock = threading.Lock()
+        self._consecutive_errors: int = 0
+        self._last_error: Optional[str] = None
+
+    def record_execution_error(self, reason: str, risk_cfg: Optional[RuntimeRiskConfig] = None) -> Dict[str, Any]:
+        """Increment consecutive live execution error counter and return kill-switch status."""
+        cfg = risk_cfg or resolve_risk_config()
+        safe_reason = logging_utils.sanitize_for_logs(reason)
+        with self._error_lock:
+            self._consecutive_errors += 1
+            self._last_error = safe_reason
+            count = self._consecutive_errors
+        tripped = count >= cfg.max_consecutive_errors
+        if tripped:
+            logging_utils.add_log(
+                "alert",
+                "RiskGuard:KillSwitch",
+                (
+                    f"Consecutive execution errors ({count}/{cfg.max_consecutive_errors}) "
+                    f"tripped kill switch: {safe_reason}"
+                ),
+                db_path=self._db_path,
+            )
+        return {
+            "consecutive_errors": count,
+            "max_consecutive_errors": cfg.max_consecutive_errors,
+            "kill_switch_tripped": tripped,
+            "last_error": safe_reason,
+        }
+
+    def record_execution_success(self) -> None:
+        """Reset consecutive error streak after a healthy execution."""
+        with self._error_lock:
+            self._consecutive_errors = 0
+            self._last_error = None
+
+    def reset_kill_switch(self) -> None:
+        """Explicitly clear the consecutive-error kill switch after operator inspection."""
+        self.record_execution_success()
+
+    def get_kill_switch_status(self, risk_cfg: Optional[RuntimeRiskConfig] = None) -> Dict[str, Any]:
+        """Return current consecutive-error kill-switch posture without raising."""
+        cfg = risk_cfg or resolve_risk_config()
+        with self._error_lock:
+            count = self._consecutive_errors
+            last_err = self._last_error
+        return {
+            "consecutive_errors": count,
+            "max_consecutive_errors": cfg.max_consecutive_errors,
+            "kill_switch_tripped": count >= cfg.max_consecutive_errors,
+            "last_error": last_err,
+        }
+
+    @staticmethod
+    def compute_atr_position_sizing(
+        *,
+        account_equity_usd: float,
+        risk_per_trade_pct: float,
+        entry_price: float,
+        atr: float,
+        atr_multiplier: float = 2.0,
+        max_notional_usd: float = 1000.0,
+    ) -> tuple[float, float, float, float]:
+        """Compute fixed-fractional ATR-volatility position size: (qty, notional_usd, risk_usd, stop_distance)."""
+        if account_equity_usd <= 0:
+            raise RiskViolationError("account_equity_usd must be strictly positive.")
+        if risk_per_trade_pct <= 0:
+            raise RiskViolationError("risk_per_trade_pct must be strictly positive.")
+        if entry_price <= 0:
+            raise RiskViolationError("entry_price must be strictly positive.")
+        if atr <= 0 or atr_multiplier <= 0:
+            raise RiskViolationError("atr and atr_multiplier must be strictly positive.")
+
+        stop_distance = float(atr) * float(atr_multiplier)
+        risk_budget = float(account_equity_usd) * (float(risk_per_trade_pct) / 100.0)
+        qty = risk_budget / stop_distance
+        notional = qty * float(entry_price)
+        if max_notional_usd > 0 and notional > max_notional_usd:
+            notional = float(max_notional_usd)
+            qty = notional / float(entry_price)
+        actual_risk = qty * stop_distance
+        return qty, notional, actual_risk, stop_distance
 
     def validate_live_gate(
         self,
@@ -305,6 +393,13 @@ class RiskGuard:
         daily_pnl = db.get_daily_realized_pnl_usd(mode=norm_mode, db_path=self._db_path)
 
         if not request.reduce_only:
+            ks = self.get_kill_switch_status(cfg)
+            if ks["kill_switch_tripped"]:
+                raise RiskViolationError(
+                    f"Execution kill switch tripped after {ks['consecutive_errors']}/"
+                    f"{ks['max_consecutive_errors']} consecutive errors; reset required before opening new risk."
+                )
+
             if cfg.max_daily_loss_usd > 0 and daily_pnl <= -abs(cfg.max_daily_loss_usd):
                 raise RiskViolationError(
                     f"Daily loss circuit breaker tripped: realized PnL ${daily_pnl:.2f} "

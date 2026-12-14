@@ -378,3 +378,102 @@ async def test_mocked_ccxt_live_futures_and_spot_execution(
     for _sym, _otype, _side, amt, _px, params in spot_client.orders_created[1:]:
         assert "reduceOnly" not in params
         assert amt == pytest.approx(0.15, rel=1e-4)
+    # Bybit V5 native orderLinkId must be attached for swap order idempotency
+    assert swap_client.orders_created[0][5].get("orderLinkId") == "cid-live-swap-1"
+
+
+async def test_consecutive_error_kill_switch_and_atr_position_sizing(
+    isolated_runtime_state: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bybit_scanner.execution.risk_guard import RiskGuard
+
+    # 1. Fixed-fractional ATR volatility position sizing
+    qty, notional, risk_usd, stop_dist = RiskGuard.compute_atr_position_sizing(
+        account_equity_usd=10_000.0,
+        risk_per_trade_pct=1.0,
+        entry_price=100.0,
+        atr=2.5,
+        atr_multiplier=2.0,
+        max_notional_usd=5_000.0,
+    )
+    assert stop_dist == pytest.approx(5.0)
+    assert qty == pytest.approx(20.0)
+    assert notional == pytest.approx(2_000.0)
+    assert risk_usd == pytest.approx(100.0)
+
+    # Cap by max_notional_usd when ATR sizing would exceed ceiling
+    capped_qty, capped_notional, _, _ = RiskGuard.compute_atr_position_sizing(
+        account_equity_usd=50_000.0,
+        risk_per_trade_pct=2.0,
+        entry_price=100.0,
+        atr=1.0,
+        atr_multiplier=1.0,
+        max_notional_usd=1_000.0,
+    )
+    assert capped_notional == pytest.approx(1_000.0)
+    assert capped_qty == pytest.approx(10.0)
+
+    # 2. Consecutive live execution errors trip kill switch after MAX_CONSECUTIVE_ERRORS
+    monkeypatch.setenv("EXECUTION_MODE", "live")
+    monkeypatch.setenv("LIVE_TRADING_CONFIRMED", "true")
+    monkeypatch.setenv("BYBIT_MAIN_API_KEY", "test-demo-key")
+    monkeypatch.setenv("BYBIT_MAIN_SECRET_KEY", "test-demo-secret")
+    monkeypatch.setenv("BYBIT_DEMO", "true")
+    monkeypatch.setenv("MAX_CONSECUTIVE_ERRORS", "2")
+
+    demo_flags: List[bool] = []
+
+    class _FailingDemoClient(_FakeCcxtClient):
+        async def enable_demo_trading(self, enabled: bool) -> None:
+            demo_flags.append(enabled)
+
+        async def create_order(self, *args: Any, **kwargs: Any) -> Dict[str, Any]:
+            raise RuntimeError("exchange 503 unavailable api_key=leak-demo-secret-123456")
+
+    reset_execution_router()
+    router = MultiExchangeOrderRouter(
+        exchange_factory=lambda _id, mtype, _cfg: _FailingDemoClient(market_type=mtype, ticker_price=95_000.0),
+        db_path=str(isolated_runtime_state),
+    )
+
+    for idx in range(2):
+        with pytest.raises(RuntimeError, match="503 unavailable"):
+            await router.execute_order(
+                OrderExecutionRequest(
+                    symbol="BTCUSDT",
+                    direction="LONG",
+                    exchange="bybit",
+                    market_type="swap",
+                    order_type="market",
+                    notional_usd=500.0,
+                    client_order_id=f"cid-fail-{idx}",
+                    mode="live",
+                )
+            )
+
+    assert demo_flags == [True, True]
+    status = router.get_status()
+    assert status.kill_switch_tripped is True
+    assert status.circuit_breaker_tripped is True
+    assert status.consecutive_errors == 2
+
+    # Subsequent new-risk orders must be blocked by kill switch
+    with pytest.raises(RiskViolationError, match="kill switch tripped"):
+        await router.execute_order(
+            OrderExecutionRequest(
+                symbol="BTCUSDT",
+                direction="LONG",
+                exchange="bybit",
+                market_type="swap",
+                order_type="market",
+                notional_usd=500.0,
+                client_order_id="cid-blocked-by-ks",
+                mode="live",
+            )
+        )
+
+    # Reset clears kill switch cleanly
+    cleared = router.reset_kill_switch()
+    assert cleared["kill_switch_tripped"] is False
+    assert cleared["consecutive_errors"] == 0

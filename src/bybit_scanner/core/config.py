@@ -29,6 +29,7 @@ class Settings(BaseSettings):
     bybit_main_api_key: Optional[str] = None
     bybit_main_secret_key: Optional[str] = None
     bybit_testnet: bool = False
+    bybit_demo: bool = False
     bybit_ws_url: Optional[str] = None
 
     # Database
@@ -69,6 +70,7 @@ class Settings(BaseSettings):
     max_notional_usd: float = 1000.0
     max_risk_per_trade_pct: float = 1.0
     max_daily_loss_usd: float = 250.0
+    max_consecutive_errors: int = 5
 
     @property
     def cors_origins_list(self) -> List[str]:
@@ -145,6 +147,7 @@ def get_exchange_credentials(exchange_id: str) -> Dict[str, Optional[str]]:
             "api_secret": None,
             "password": None,
             "sandbox": None,
+            "demo": None,
             "wallet_address": None,
             "private_key": None,
         }
@@ -169,14 +172,17 @@ def get_exchange_credentials(exchange_id: str) -> Dict[str, Optional[str]]:
         wallet_vars.append(f"{prefix}_WALLET_ADDRESS")
         private_key_vars.append(f"{prefix}_PRIVATE_KEY")
 
+    demo_vars: List[str] = []
     if "BYBIT" in prefixes:
         sandbox_vars.append("BYBIT_TESTNET")
+        demo_vars.append("BYBIT_DEMO")
 
     return {
         "api_key": _first_env_value(api_key_vars),
         "api_secret": _first_env_value(secret_vars),
         "password": _first_env_value(password_vars),
         "sandbox": _first_env_value(sandbox_vars),
+        "demo": _first_env_value(demo_vars),
         "wallet_address": _first_env_value(wallet_vars),
         "private_key": _first_env_value(private_key_vars),
     }

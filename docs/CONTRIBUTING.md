@@ -8,8 +8,8 @@ Thank you for contributing! Please follow the environment, architecture, code qu
 
 1. **Fork & Clone**
    ```bash
-   git clone https://github.com/beydah/ByBit-Scanner-Bot.git
-   cd ByBit-Scanner-Bot
+   git clone https://github.com/beydah/bybit-trading-bot.git
+   cd bybit-trading-bot
    ```
 2. **Create a Python `.venv` (Python 3.11+)**
    ```bash

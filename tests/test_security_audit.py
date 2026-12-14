@@ -160,3 +160,46 @@ def test_tracked_files_secret_and_db_hygiene() -> None:
         content = file_path.read_text(encoding="utf-8", errors="ignore")
         for pattern in secret_patterns:
             assert not pattern.search(content), f"Potential secret pattern matched in tracked file {rel_path}"
+
+
+def test_cwe312_log_redaction_scrubs_secrets_in_text_mappings_and_sqlite(isolated_runtime_state: Path) -> None:
+    import logging
+
+    from bybit_scanner.core import logging_utils
+
+    synthetic_openai = "sk-proj-" + ("A" * 28)
+    synthetic_tg = "123456789:AABBCCDDEEFFGGHHIIJJKKLLMMNNOOPPQQRRSSTT"
+    synthetic_bearer = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.fake"
+
+    raw_msg = (
+        f"Authorization: Bearer {synthetic_bearer} api_secret=mySuperSecretValue999 "
+        f"token={synthetic_openai} tg={synthetic_tg}"
+    )
+    sanitized = logging_utils.sanitize_for_logs(raw_msg)
+    for leak in (synthetic_openai, synthetic_tg, synthetic_bearer, "mySuperSecretValue999"):
+        assert leak not in sanitized
+    assert "[REDACTED]" in sanitized
+
+    # Recursive mapping redaction
+    safe_map = logging_utils.sanitize_mapping(
+        {
+            "apiKey": "live-key-123456",
+            "secret": "live-secret-987654",
+            "nested": {"X-BAPI-SIGN": "deadbeefcafe", "symbol": "BTCUSDT"},
+        }
+    )
+    assert safe_map["apiKey"] == "[REDACTED]"
+    assert safe_map["secret"] == "[REDACTED]"
+    assert safe_map["nested"]["X-BAPI-SIGN"] == "[REDACTED]"
+    assert safe_map["nested"]["symbol"] == "BTCUSDT"
+
+    # SQLite add_log automatically scrubs before persistence
+    assert logging_utils.add_log("error", "AuditTest", raw_msg, db_path=str(isolated_runtime_state)) is True
+    rows = logging_utils.get_logs(limit=5, log_type="error", db_path=str(isolated_runtime_state))
+    assert rows and all("mySuperSecretValue999" not in r["description"] for r in rows)
+    assert all(synthetic_openai not in r["description"] for r in rows)
+
+    # RedactingLogFilter scrubs Python logging records in place
+    rec = logging.LogRecord("test", logging.WARNING, __file__, 1, "Failed with %s", (raw_msg,), None)
+    assert logging_utils.RedactingLogFilter().filter(rec) is True
+    assert "mySuperSecretValue999" not in str(rec.args)
